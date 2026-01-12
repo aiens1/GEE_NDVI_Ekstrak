@@ -1,0 +1,179 @@
+// ==========================================
+// 1. INPUT DATA & FILTER LOKASI
+// ==========================================
+
+var table = ee.FeatureCollection("projects/newproj-481810/assets/BatasSawahperKec");
+
+var namaProvinsi = 'Jawa Timur'; 
+var namaKabupaten = 'Magetan'; 
+
+var sawah_target = table.filter(ee.Filter.and(
+    ee.Filter.eq('Provinsi', namaProvinsi),
+    ee.Filter.eq('KAB', namaKabupaten)
+));
+
+Map.centerObject(sawah_target, 11);
+Map.addLayer(sawah_target, {color: 'red'}, 'Batas Sawah Asli');
+
+// ==========================================
+// 2. DATA PREPARATION (RAW COLLECTION)
+// ==========================================
+
+function maskS2clouds(image) {
+  var qa = image.select('QA60');
+  var cloudBitMask = 1 << 10;
+  var cirrusBitMask = 1 << 11;
+  var mask = qa.bitwiseAnd(cloudBitMask).eq(0)
+             .and(qa.bitwiseAnd(cirrusBitMask).eq(0));
+  return image.updateMask(mask).divide(10000)
+              .copyProperties(image, ['system:time_start']);
+}
+
+// Ambil data SATU TAHUN PENUH untuk analisis stabilitas
+// Walaupun target analisis mungkin cuma 3 bulan, kita butuh data setahun
+// untuk melihat perilaku piksel (apakah dia berubah atau diam terus)
+var s2_full_year = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+    .filterBounds(sawah_target.geometry()) 
+    .filterDate('2024-01-01', '2024-12-31') // Setahun penuh
+    .map(maskS2clouds);
+
+// ==========================================
+// 3. MEMBUAT MASKER STABILITAS (YOUR IDEA)
+// ==========================================
+
+// Langkah 1: Hitung NDVI untuk seluruh image dalam setahun
+var ndvi_collection = s2_full_year.map(function(img) {
+  return img.normalizedDifference(['B8', 'B4']).rename('NDVI');
+});
+
+// Langkah 2: Hitung Standar Deviasi (Fluktuasi) per piksel
+// Semakin tinggi nilainya, semakin dinamis perubahannya (Sawah)
+// Semakin mendekati 0, semakin stabil (Bangunan/Air Permanen)
+var ndvi_stdDev = ndvi_collection.reduce(ee.Reducer.stdDev());
+
+// Langkah 3: Tentukan Threshold (Ambang Batas)
+// Nilai 0.1 biasanya batas aman.
+// Jika fluktuasi NDVI < 0.1 selama setahun --> Anggap Bangunan/Jalan
+var threshold = 0.20; 
+var vegetation_mask = ndvi_stdDev.gt(threshold);
+
+// VISUALISASI PENTING UNTUK CEK HASIL
+// Area HITAM = Dibuang (Dianggap Bangunan/Stabil)
+// Area PUTIH = Disimpan (Sawah/Vegetasi Aktif)
+Map.addLayer(ndvi_stdDev, {min: 0, max: 0.3, palette: ['black', 'white']}, 'Peta Fluktuasi (StdDev)');
+Map.addLayer(vegetation_mask.clip(sawah_target), {min: 0, max: 1, palette: ['red', 'green']}, 'Mask (Merah=Buang, Hijau=Sawah)');
+
+
+// ==========================================
+// 4. PENERAPAN MASK KE DATA UTAMA (PERBAIKAN)
+// ==========================================
+
+// Koleksi Utama yang akan diolah
+var s2_main = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+    .filterBounds(sawah_target.geometry()) 
+    .filterDate('2024-01-01', '2024-12-31')
+    .map(function(img) {
+        // Jalankan fungsi mask awan
+        var cleanImg = maskS2clouds(img);
+        
+        // PERBAIKAN ERROR DISINI:
+        // Bungkus 'cleanImg' dengan 'ee.Image()' agar GEE tahu ini adalah gambar.
+        return ee.Image(cleanImg).updateMask(vegetation_mask); 
+    });
+    
+// ==========================================
+// 5. KOMPOSIT 10 HARIAN (SAMA SEPERTI SEBELUMNYA)
+// ==========================================
+
+var startDate = ee.Date('2024-01-01');
+var endDate = ee.Date('2024-12-31');
+var dayStep = 10;
+
+var dates = ee.List.sequence(
+  startDate.millis(), 
+  endDate.millis(), 
+  dayStep * 24 * 60 * 60 * 1000
+);
+
+var makeComposite = function(dateMillis) {
+  var start = ee.Date(dateMillis);
+  var end = start.advance(dayStep, 'day');
+  var col = s2_main.filterDate(start, end); // Menggunakan s2_main yang sudah dimask
+  
+  var ndviCol = col.map(function(img) {
+    return img.normalizedDifference(['B8', 'B4']).rename('NDVI');
+  });
+  
+  var comp = ee.Algorithms.If(
+    col.size().gt(0),
+    ndviCol.median(), 
+    ee.Image().rename('NDVI').set('system:time_start', start.millis())
+  );
+  
+  return ee.Image(comp)
+    .set('system:time_start', start.millis())
+    .set('date_label', start.format('YYYY-MM-dd'));
+};
+
+var ndviSeries = ee.ImageCollection(dates.map(makeComposite));
+var ndviVis = ndviSeries.select('NDVI');
+
+// Visualisasi Layer Akhir (Cek apakah rumah bolong)
+var ndviParams = {min: 0, max: 0.8, palette: ['#FFFFFF', '#CE7E45', '#FCD163', '#056201']};
+var sampleLayer = ee.Image(ndviVis.toList(ndviVis.size()).get(10)); // Ambil data agak tengah
+Map.addLayer(sampleLayer.clip(sawah_target), ndviParams, 'Hasil NDVI Bersih (Stdev Filter)');
+
+// ==========================================
+// 6. EKSPOR DATA (DIPERBAIKI)
+// ==========================================
+
+var tableData = ndviVis.map(function(img) {
+  var date = img.get('date_label');
+  
+  // SOLUSI BIAS: Gunakan Combined Reducer
+  // Kita ambil Mean, tapi juga Median (P50), P10, dan P90.
+  // P10 dan P90 akan membantu Anda melihat apakah satu kecamatan serempak atau tidak.
+  var myReducer = ee.Reducer.mean()
+      .combine({
+        reducer2: ee.Reducer.median(),
+        sharedInputs: true
+      })
+      .combine({
+        reducer2: ee.Reducer.percentile([10, 90]),
+        sharedInputs: true
+      })
+      .combine({
+        reducer2: ee.Reducer.count(), // Untuk tahu berapa piksel yg valid
+        sharedInputs: true
+      });
+
+  var stats = img.reduceRegions({
+    collection: sawah_target,
+    reducer: myReducer, 
+    scale: 10,
+    // NAIKKAN tileScale agar kuat memproses poligon rumit
+    tileScale: 16 
+  });
+  
+  return stats.map(function(f) {
+    // Pastikan tanggal masuk
+    return f.set('date', date); 
+  });
+}).flatten();
+
+// Filter baris yang kosong (null)
+var tableClean = tableData.filter(ee.Filter.notNull(['mean']));
+
+// Pastikan kolom KECAMATAN (atau nama kolom identitas di aset Anda) ikut terpilih
+// Ganti 'KECAMATAN' sesuai nama kolom di aset Anda, misal 'WADMKC' atau 'NAMOBJ'
+var columnsToExport = ['OBJECTID', 'WADMKC','date', 'mean', 'median', 'p10', 'p90', 'count']; 
+
+// Jika Anda tidak yakin nama kolomnya, hapus baris "selectors" di bawah ini,
+// tapi CSV akan berisi semua kolom shp.
+
+Export.table.toDrive({
+  collection: tableClean,
+  description: 'NDVI_Stats_PerKecamatan_Fix' + namaKabupaten.replace(/\s/g, ''), 
+  fileFormat: 'CSV',
+  // selectors: columnsToExport // Aktifkan jika ingin kolom spesifik saja
+});
